@@ -83,6 +83,7 @@ select{-webkit-appearance:none;appearance:none;width:100%;font:inherit;font-size
 .btn:active{transform:scale(.98);background:rgba(255,255,255,.12)}
 .btn.primary{background:linear-gradient(135deg,#3d8bff,#7a5cff);border-color:transparent}
 .btn svg{width:18px;height:18px}
+.btn:disabled{opacity:.4;pointer-events:none}
 .banner{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:16px;margin-bottom:12px;
   background:rgba(90,169,255,.1);border:1px solid rgba(90,169,255,.28);font-size:14px}
 .banner .btn{flex:none;padding:8px 14px;font-size:14px}
@@ -293,7 +294,25 @@ details p,details li{line-height:1.55}
         <label>Band low (Hz)<input type="number" id="m-f1" min="0" step="any" inputmode="decimal" value="300"></label>
         <label>Band high (Hz)<input type="number" id="m-f2" min="0" step="any" inputmode="decimal" value="3400"></label>
         <label>Calibration (dB)<input type="number" id="m-cal" step="any" inputmode="decimal" value="0"></label>
+        <label style="grid-column:1/-1">Calibration profile<select id="m-prof"></select></label>
       </div>
+      <div class="btns" style="margin-top:8px">
+        <button class="btn" id="m-pmatch" style="grid-column:1/-1">Match a reference meter</button>
+        <button class="btn" id="m-psave">Save profile</button>
+        <button class="btn" id="m-pdel">Delete profile</button>
+        <button class="btn" id="m-pexp">Export profiles</button>
+        <button class="btn" id="m-pimp">Import profiles</button>
+        <input type="file" id="m-pfile" accept=".json,application/json" hidden>
+      </div>
+      <details style="margin-top:12px"><summary>How to calibrate an iPhone</summary>
+        <ol style="padding-left:18px;margin:8px 0 0">
+          <li>Put the phone next to a calibrated sound level meter, with the bottom microphone pointing at a steady source such as pink noise or a fan. Use a level well above the room's background noise, around 70–90 dB.</li>
+          <li>Choose the same weighting (Z or A) on both. Record for 10–30 s with the phone while the meter measures Leq over the same time.</li>
+          <li>Stop the recording, tap <b>Match a reference meter</b> and type in the meter's Leq. The offset is set to the difference.</li>
+          <li>Tap <b>Save profile</b> and give it a name, for example the phone model. Choose the profile later to get the same offset again.</li>
+        </ol>
+        <p style="margin:8px 0 0">Microphones differ between phones, even of the same model, so calibrate each phone. A case, a cover over the microphone or iOS updates can change the offset, so check it again from time to time. Export the profiles to keep a copy or move them to another phone.</p>
+      </details>
       <div class="meta" id="m-lmeta">Levels come from integrating the power spectrum (DC excluded), with optional A-weighting (IEC 61672). Live values use a 2048-point FFT and Fast (125 ms) time weighting. After recording they show the Leq of the whole recording, taken from the Welch PSD. Calibration is a dB offset added to dBFS. Set it to get dB SPL, for example from a reference meter. If it is 0 the levels are in dBFS.</div>
     </div>
 
@@ -1042,10 +1061,80 @@ function levelOpts(){
   return { a, cal, on:mBand(), band:mBand()?bandEdges():null,
     unit:cal ? (a?'dB(A)':'dB') : (a?'dB(A)FS':'dBFS') };
 }
+/* ---- calibration profiles: named dB offsets, one per phone, kept in localStorage ---- */
+const PKEY='pv-cal-profiles';
+const prof={ list:[], active:null };
+try{ const s=JSON.parse(localStorage.getItem(PKEY)||'{}'); if (Array.isArray(s.list)) prof.list=s.list; prof.active=s.active??null; }catch(_){}
+const savePro=()=>{ try{ localStorage.setItem(PKEY, JSON.stringify(prof)); }catch(_){} };
+const calVal=()=>parseFloat($('#m-cal').value)||0;
+const sameCal=(a,b)=>Math.abs(a-b)<0.005;
+const sgn=v=>(v>=0?'+':'')+v.toFixed(1);
+function renderProfiles(){
+  const sel=$('#m-prof'), p=prof.list.find(q=>q.name===prof.active);
+  if (p && !sameCal(p.cal,calVal())) prof.active=null; // offset was edited by hand
+  sel.innerHTML='';
+  sel.add(new Option(prof.list.length?'None (manual offset)':'None saved yet', ''));
+  prof.list.slice().sort((a,b)=>a.name.localeCompare(b.name)).forEach(q=>sel.add(new Option(`${q.name} · ${sgn(q.cal)} dB`, q.name)));
+  sel.value=prof.active||'';
+  $('#m-pdel').disabled=!prof.active;
+}
+function setCal(v){ $('#m-cal').value=+v.toFixed(2); onLevelOpts(); }
+$('#m-prof').addEventListener('change',e=>{
+  const p=prof.list.find(q=>q.name===e.target.value); prof.active=p?p.name:null; savePro();
+  if (p){ setCal(p.cal); toast(`Profile "${p.name}": ${sgn(p.cal)} dB`); }
+  renderProfiles();
+});
+$('#m-cal').addEventListener('input',()=>{ renderProfiles(); savePro(); });
+$('#m-pmatch').onclick=()=>{
+  // A prompt blocks the page, which would drop audio during a recording, so match against the Leq afterwards.
+  if (M.rec) return toast('Stop the recording first. The match uses the Leq of the whole recording.', 4000);
+  const t=M.lastTot, a=mWt()==='a';
+  if (!Number.isFinite(t) || M.lastKind!=='Leq') return toast('Record the source first, then match against its Leq', 4000);
+  const s=prompt(`Reference meter Leq over the same time, in ${a?'dB(A)':'dB (Z, flat)'}?\nThe recording's Leq before calibration is ${t.toFixed(1)} ${a?'dB(A)FS':'dBFS'}.`);
+  if (s==null) return; const ref=parseFloat(s.replace(',','.'));
+  if (!Number.isFinite(ref)) return toast('That is not a number');
+  setCal(ref-t); renderProfiles();
+  toast(`Offset set to ${sgn(ref-t)} dB. Tap Save profile to keep it.`, 4000);
+};
+$('#m-psave').onclick=()=>{
+  const cur=prof.list.find(q=>q.name===prof.active);
+  const name=(prompt(`Name for this calibration (${sgn(calVal())} dB), for example the phone model:`, cur?cur.name:'iPhone')||'').trim();
+  if (!name) return;
+  const old=prof.list.find(q=>q.name===name);
+  if (old && !sameCal(old.cal,calVal()) && !confirm(`Replace "${name}" (${sgn(old.cal)} dB) with ${sgn(calVal())} dB?`)) return;
+  const entry={ name, cal:+calVal().toFixed(2), weighting:mWt()==='a'?'A':'Z', saved:new Date().toISOString() };
+  if (old) Object.assign(old, entry); else prof.list.push(entry);
+  prof.active=name; savePro(); renderProfiles(); toast(`Saved "${name}"`);
+};
+$('#m-pdel').onclick=()=>{
+  const p=prof.list.find(q=>q.name===prof.active); if (!p) return;
+  if (!confirm(`Delete the profile "${p.name}"? The offset in use stays as it is.`)) return;
+  prof.list=prof.list.filter(q=>q!==p); prof.active=null; savePro(); renderProfiles();
+};
+$('#m-pexp').onclick=()=>{
+  if (!prof.list.length) return toast('No profiles to export yet');
+  saveFile(`pocketvibs_calibration_${stamp()}.json`, [JSON.stringify({ app:'pocketvibs', kind:'mic-calibration', profiles:prof.list }, null, 2)], 'application/json');
+};
+$('#m-pimp').onclick=()=>{ const i=$('#m-pfile'); i.value=''; i.click(); };
+$('#m-pfile').onchange=async e=>{
+  const f=e.target.files[0]; if (!f) return;
+  try{
+    const j=JSON.parse(await f.text()), arr=Array.isArray(j)?j:j.profiles;
+    if (!Array.isArray(arr)) throw new Error('no profiles in the file');
+    let n=0;
+    for (const q of arr){ const name=String(q&&q.name||'').trim(), cal=+(q&&q.cal);
+      if (!name || !Number.isFinite(cal)) continue;
+      const entry={ name, cal, weighting:q.weighting, saved:q.saved };
+      const old=prof.list.find(x=>x.name===name); if (old) Object.assign(old, entry); else prof.list.push(entry); n++; }
+    savePro(); renderProfiles(); toast(n?`Imported ${n} profile${n>1?'s':''}`:'No valid profiles in the file', 3500);
+  }catch(err){ toast('Could not import: '+err.message, 4000); }
+};
+renderProfiles();
+
 // msTot/msBand in FS²; kind is 'live' or 'Leq'
 function showLevels(msTot, msBand, kind){
   const o=levelOpts(), dB=ms=>ms>0?10*Math.log10(ms):NaN, f=v=>Number.isFinite(v)?v.toFixed(1):'—';
-  const tot=dB(msTot), band=dB(msBand);
+  const tot=dB(msTot), band=dB(msBand); M.lastTot=tot; M.lastKind=kind; // uncalibrated, for "Match a reference meter"
   $('#m-ltot').innerHTML=f(tot+o.cal)+`<small>${o.unit}</small>`;
   $('#m-lband').innerHTML=(o.band?f(band+o.cal):'—')+`<small>${o.unit}</small>`;
   $('#m-ltot').previousElementSibling.textContent='Total'+(kind?' · '+kind:'');
@@ -1157,7 +1246,7 @@ $('#m-lvlcsv').onclick=()=>{
   const o=levelOpts(), x=M.data, B=4096, P={ nperseg:B, overlap:0, window:'hann', detrend:'constant', scaling:'density' };
   const d=ms=>(ms>0?10*Math.log10(ms):-Infinity).toFixed(2);
   let s='';
-  if (x) s+=`# Spectral levels per ${B}-sample block (Hann, DC excluded) | A = IEC 61672 A-weighting | band=${o.band?o.band[0]+'-'+o.band[1]+' Hz':'off'} | values in dBFS; add calibration ${o.cal} dB for dB SPL | start=${M.iso}\n`;
+  if (x) s+=`# Spectral levels per ${B}-sample block (Hann, DC excluded) | A = IEC 61672 A-weighting | band=${o.band?o.band[0]+'-'+o.band[1]+' Hz':'off'} | values in dBFS; add calibration ${o.cal} dB${prof.active?` (profile "${prof.active}")`:''} for dB SPL | start=${M.iso}\n`;
   s+='time_s,rms_dbfs,peak_dbfs'+(x?',rms_dbAfs'+(o.band?',band_dbfs,band_dbAfs':''):'')+'\n';
   for (const [t,r,p] of M.levels){ s+=t.toFixed(4)+','+r.toFixed(2)+','+p.toFixed(2);
     if (x){ const st=Math.round(t*M.fs), w=welch(x.subarray(st,st+B),M.fs,P);
