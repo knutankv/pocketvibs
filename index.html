@@ -315,7 +315,7 @@ details p,details li{line-height:1.55}
         </ol>
         <p style="margin:8px 0 0">Microphones differ between phones, even of the same model, so calibrate each phone. A case, a cover over the microphone or iOS updates can change the offset, so check it again from time to time. Export the profiles to keep a copy or move them to another phone.</p>
       </details>
-      <div class="meta" id="m-lmeta">Levels come from integrating the power spectrum (DC excluded), with optional A-weighting (IEC 61672). Live values use a 2048-point FFT and Fast (125 ms) time weighting. After recording they show the Leq of the whole recording, taken from the Welch PSD. Calibration is a dB offset added to dBFS. Set it to get dB SPL, for example from a reference meter. If it is 0 the levels are in dBFS. The <b>Uncalibrated estimate</b> profile (+100 dB) is a rough starting point, chosen automatically on iPhone the first time the app opens. It can be ±10 dB off.<br>
+      <div class="meta" id="m-lmeta">Levels come from integrating the power spectrum (DC excluded), with optional A-weighting (IEC 61672). Live values use a 2048-point FFT and Fast (125 ms) time weighting. After recording they show the Leq of the whole recording, taken from the Welch PSD. Calibration is a dB offset added to dBFS. Set it to get dB SPL, for example from a reference meter. If it is 0 the levels are in dBFS. The <b>Uncalibrated estimate</b> profile (+125 dB) is a rough starting point for iPhone, chosen automatically the first time the app opens. It is not a measurement of your phone, so calibrate it.<br>
         Calibrated levels change colour at 70, 85 and 100 dB. <b>Noise dose</b> uses the NIOSH limit of 85 dB(A) over 8 hours with a 3 dB exchange rate: every 3 dB more halves the allowed time. It always uses A-weighting, whichever weighting is shown. 100 % is the daily limit. This is a guide, not an occupational measurement, which needs an IEC 61672 meter or dosimeter.</div>
     </div>
 
@@ -1080,7 +1080,8 @@ function levelOpts(){
 const PKEY='pv-cal-profiles';
 // Built-in starting point. Not a measurement: web audio levels on iPhones are not published and vary
 // between phones and iOS versions, so this only puts readings roughly in the right range (±10 dB).
-const EST={ name:'Uncalibrated estimate', cal:100, builtin:true };
+// 125 dB: one iPhone read 17.4 dB(A) with +100 where two other meters read 43 dB(A) (Dec 2026). Still a rough guess.
+const EST={ name:'Uncalibrated estimate', cal:125, builtin:true };
 const BUILTIN=[EST];
 const prof={ list:[], active:null };
 const firstRun=localStorage.getItem(LVKEY)==null && localStorage.getItem(PKEY)==null;
@@ -1157,6 +1158,8 @@ $('#m-pfile').onchange=async e=>{
     savePro(); renderProfiles(); toast(n?`Imported ${n} profile${n>1?'s':''}`:'No valid profiles in the file', 3500);
   }catch(err){ toast('Could not import: '+err.message, 4000); }
 };
+if (prof.active===EST.name && !sameCal(calVal(),EST.cal)){ $("#m-cal").value=EST.cal; // estimate value changed between versions
+  try{ const s=JSON.parse(localStorage.getItem(LVKEY)||"{}"); s.cal=String(EST.cal); localStorage.setItem(LVKEY, JSON.stringify(s)); }catch(_){} }
 renderProfiles();
 
 // msTot/msBand in FS²; kind is 'live' or 'Leq'
@@ -1226,7 +1229,14 @@ $('#m-rec').onclick=async()=>{
   M.src.connect(M.an); M.src.connect(M.proc); M.proc.connect(M.ctx.destination);
   M.rec=true; M.start=performance.now(); $('#m-rec').classList.add('on');
   $('#m-wavetitle').textContent='Waveform · live'; $('#m-spectitle').textContent='Live spectrum';
-  $('#m-info').textContent=`${M.fs} Hz · mono`; updateWake();
+  // Report the processing the browser actually applied: noise suppression or auto gain would make levels wrong.
+  let st={}; try{ st=M.stream.getAudioTracks()[0].getSettings()||{}; }catch(_){}
+  const proc=[['echoCancellation','echo cancel'],['noiseSuppression','noise suppr.'],['autoGainControl','auto gain']]
+    .filter(([k])=>k in st).map(([k,n])=>`${n} ${st[k]?'ON':'off'}`);
+  const on=['echoCancellation','noiseSuppression','autoGainControl'].filter(k=>st[k]);
+  M.proc_info=proc.length?proc.join(', '):'processing not reported by the browser';
+  $('#m-info').textContent=`${M.fs} Hz · mono · ${M.proc_info}`; updateWake();
+  if (on.length) toast(`The browser kept ${on.length>1?'some audio processing':'audio processing'} on (${on.join(', ')}). Levels may be wrong.`, 5000);
 };
 function stopMic(){
   M.rec=false; $('#m-rec').classList.remove('on');
@@ -1237,7 +1247,7 @@ function stopMic(){
   M.data=out; M.chunks=[]; micCanvases().forEach(c=>c._zoom=c._yzoom=c._cur=null); updateWake();
   $('#m-info').textContent=`${(len/M.fs).toFixed(1)} s · ${M.fs} Hz · computing…`;
   $('#m-wavetitle').textContent='Waveform · recording'; $('#m-spectitle').textContent='Power spectral density · Welch';
-  setTimeout(()=>{ computeMic(); drawMicStatic(); $('#m-info').textContent=`${(len/M.fs).toFixed(1)} s · ${M.fs} Hz · ${len.toLocaleString()} samples`; }, 30);
+  setTimeout(()=>{ computeMic(); drawMicStatic(); $('#m-info').textContent=`${(len/M.fs).toFixed(1)} s · ${M.fs} Hz · ${len.toLocaleString()} samples${M.proc_info?" · "+M.proc_info:""}`; }, 30);
 }
 function computeMic(){
   if (!M.data || M.data.length<64){ M.psd=null; M.spec=null; return; }
