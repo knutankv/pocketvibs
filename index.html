@@ -319,6 +319,18 @@ details p,details li{line-height:1.55}
     <div class="card">
       <h2 id="m-wavetitle">Waveform</h2>
       <canvas class="cv-small" id="m-wave"></canvas>
+      <div class="row" style="margin-top:12px;gap:8px">
+        <button class="btn primary" id="m-play" style="flex:1"><svg id="m-playico" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg><span id="m-playtxt">Play</span></button>
+        <span class="seg" id="m-pf"><button data-v="off">Unfiltered</button><button data-v="bp" class="on">Band-pass</button></span>
+      </div>
+      <div class="params">
+        <label>Low cut (Hz)<input type="number" id="m-pl" min="0" step="any" inputmode="decimal" value="300" placeholder="none"></label>
+        <label>High cut (Hz)<input type="number" id="m-ph" min="0" step="any" inputmode="decimal" value="3400" placeholder="none"></label>
+        <label>Slope<select id="m-po"><option value="1">12 dB/oct</option><option value="2" selected>24 dB/oct</option><option value="4">48 dB/oct</option></select></label>
+        <label>Gain<select id="m-pg"><option value="auto" selected>Normalize</option><option value="0">0 dB</option><option value="6">+6 dB</option><option value="12">+12 dB</option><option value="20">+20 dB</option><option value="30">+30 dB</option></select></label>
+        <label style="grid-column:span 2">&nbsp;<button class="btn" id="m-pcopy" style="padding:8px">Use level band</button></label>
+      </div>
+      <div class="meta" id="m-pmeta">Plays the part of the waveform you can see, so zoom in to play one section. Leave a cut empty to turn that side of the filter off. You can change the cuts while it plays. <b>Normalize</b> sets the gain from the PSD level in the band. A limiter keeps the output from clipping. On iPhone, turn the volume up, and switch off silent mode if you hear nothing.</div>
     </div>
 
     <div class="card">
@@ -1156,6 +1168,7 @@ function liveLevels(now){
 
 $('#m-rec').onclick=async()=>{
   if (M.rec) return stopMic();
+  pbStop();
   if (!navigator.mediaDevices?.getUserMedia) return toast('Microphone not available. HTTPS is needed.');
   const AC=window.AudioContext||window.webkitAudioContext; M.ctx=new AC(); // create inside gesture (iOS)
   try{ M.stream=await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:false, noiseSuppression:false, autoGainControl:false, channelCount:1 } }); }
@@ -1256,6 +1269,98 @@ $('#m-lvlcsv').onclick=()=>{
   saveFile(`mic_levels_${stamp()}.csv`,[s],'text/csv');
 };
 
+/* ---------------- playback with a band-pass filter ---------------- */
+// Graph: buffer source → Butterworth high-pass sections → low-pass sections → gain → limiter → speaker.
+const PB={ ctx:null, buf:null, bufData:null, src:null, nodes:[], hp:[], lp:[], gain:null, t0:0, off:0, end:0, playing:false, raf:0, shape:'', prevCur:null };
+const PBKEY='pv-play';
+try{ const s=JSON.parse(localStorage.getItem(PBKEY)||'{}');
+  for (const k of ['pl','ph','po','pg']) if (s[k]!=null) $('#m-'+k).value=s[k];
+  if (s.pf) $$('#m-pf button').forEach(b=>b.classList.toggle('on',b.dataset.v===s.pf));
+}catch(_){}
+const pbMode=seg('m-pf',()=>pbChanged(true));
+const pbSave=()=>{ try{ localStorage.setItem(PBKEY, JSON.stringify({ pl:$('#m-pl').value, ph:$('#m-ph').value, po:$('#m-po').value, pg:$('#m-pg').value, pf:pbMode() })); }catch(_){} };
+function pbBand(){ // {L,H} in Hz, 0 = that side off; null if the edges are invalid
+  const nyq=M.fs/2, lo=parseFloat($('#m-pl').value), hi=parseFloat($('#m-ph').value);
+  const L=lo>0 && lo<nyq ? lo : 0, H=hi>0 && hi<nyq ? hi : 0, ok=!(L && H && H<=L);
+  $('#m-pl').classList.toggle('bad',!ok); $('#m-ph').classList.toggle('bad',!ok);
+  return ok?{ L, H }:null;
+}
+const bwQ=k=>Array.from({ length:k },(_,i)=>1/(2*Math.cos(Math.PI*(2*i+1)/(4*k)))); // Butterworth order 2k as k biquads
+function pbGain(b){
+  const g=$('#m-pg').value; if (g!=='auto') return 10**(+g/20);
+  if (!M.psd) return 1; // normalize: band RMS from the Welch PSD → about −20 dBFS
+  const ms=bandPower(M.psd, b && (b.L||b.H) ? [b.L||0, b.H||Infinity] : null, false);
+  return ms>0 ? clamp(0.1/Math.sqrt(ms), 0.01, 3000) : 1;
+}
+function pbRange(){ const T=M.data.length/M.fs, z=$('#m-wave')._zoom;
+  return z && !z.lx ? [Math.max(0,z.a), Math.min(T,z.b)] : [0,T]; }
+const pbPos=()=>PB.off+(PB.ctx.currentTime-PB.t0);
+function pbUI(){
+  $('#m-playtxt').textContent=PB.playing?'Stop':'Play';
+  $('#m-playico').innerHTML=PB.playing?'<rect x="6" y="6" width="12" height="12" rx="2"/>':'<path d="M7 4.5v15l13-7.5z"/>';
+}
+async function pbStart(from){
+  if (M.rec) return toast('Stop the recording first');
+  if (!M.data || M.data.length<64) return toast('Record or load a sound first');
+  const filt=pbMode()==='bp', b=filt?pbBand():{ L:0, H:0 };
+  if (!b) return toast('The low cut must be below the high cut');
+  const AC=window.AudioContext||window.webkitAudioContext;
+  if (!PB.ctx){ try{ PB.ctx=new AC({ sampleRate:M.fs }); }catch(_){ PB.ctx=new AC(); } }
+  try{ if (navigator.audioSession) navigator.audioSession.type='playback'; }catch(_){} // iOS: play even in silent mode where supported
+  const ctx=PB.ctx; ctx.resume();
+  if (PB.bufData!==M.data){
+    try{ PB.buf=ctx.createBuffer(1, M.data.length, M.fs); }catch(e){ return toast(`This browser cannot play audio at ${M.fs} Hz`, 4000); }
+    PB.buf.copyToChannel(M.data, 0); PB.bufData=M.data;
+  }
+  const k=+$('#m-po').value, chain=[];
+  PB.hp=b.L?bwQ(k).map(q=>{ const f=ctx.createBiquadFilter(); f.type='highpass'; f.frequency.value=b.L; f.Q.value=q; return f; }):[];
+  PB.lp=b.H?bwQ(k).map(q=>{ const f=ctx.createBiquadFilter(); f.type='lowpass'; f.frequency.value=b.H; f.Q.value=q; return f; }):[];
+  PB.shape=`${!!b.L}${!!b.H}${k}`;
+  const src=ctx.createBufferSource(); src.buffer=PB.buf;
+  PB.gain=ctx.createGain(); PB.gain.gain.value=pbGain(b);
+  const lim=ctx.createDynamicsCompressor(); lim.threshold.value=-3; lim.knee.value=0; lim.ratio.value=20; lim.attack.value=0.002; lim.release.value=0.15;
+  chain.push(src, ...PB.hp, ...PB.lp, PB.gain, lim);
+  for (let i=0;i<chain.length-1;i++) chain[i].connect(chain[i+1]);
+  lim.connect(ctx.destination);
+  const [a,e]=pbRange(); let s=from??a; if (!(s>=a && e-s>0.05)) s=a;
+  src.start(0, s, e-s); src.onended=()=>{ if (PB.src===src) pbStop(); };
+  const cv=$('#m-wave'); if (from==null) PB.prevCur=cv._cur; // restarts pass a position and keep the saved cursor
+  PB.src=src; PB.nodes=chain; PB.t0=ctx.currentTime; PB.off=s; PB.end=e; PB.playing=true; pbUI();
+  cancelAnimationFrame(PB.raf); PB.raf=requestAnimationFrame(pbTick);
+}
+function pbStop(keepCursor){
+  if (PB.src){ const s=PB.src; PB.src=null; try{ s.stop(); }catch(_){} }
+  PB.nodes.forEach(n=>{ try{ n.disconnect(); }catch(_){} }); PB.nodes=[];
+  if (!PB.playing) return;
+  PB.playing=false; cancelAnimationFrame(PB.raf); pbUI();
+  if (!keepCursor){ const cv=$('#m-wave'); cv._cur=PB.prevCur; PB.prevCur=null; repaintCursor(cv);
+    try{ if (navigator.audioSession) navigator.audioSession.type='auto'; }catch(_){} }
+}
+function pbTick(){
+  if (!PB.playing) return;
+  const t=pbPos(), cv=$('#m-wave'), v=cv._view;
+  if (v && v.dom){ cv._cur={ u:(t-v.dom[0])/(v.dom[1]-v.dom[0]), d:t, lx:false, pin:false }; repaintCursor(cv); }
+  PB.raf=requestAnimationFrame(pbTick);
+}
+// Edges and gain change in place while playing; a new filter shape (side on/off, slope, mode) restarts at the same spot.
+function pbChanged(restart){
+  pbSave(); if (!PB.playing) { if (pbMode()==='bp') pbBand(); return; }
+  const filt=pbMode()==='bp', b=filt?pbBand():{ L:0, H:0 }; if (!b) return;
+  const k=+$('#m-po').value;
+  if (restart || `${!!b.L}${!!b.H}${k}`!==PB.shape){ const t=pbPos(); pbStop(true); pbStart(t); return; }
+  const now=PB.ctx.currentTime;
+  PB.hp.forEach(f=>f.frequency.setTargetAtTime(b.L, now, 0.02));
+  PB.lp.forEach(f=>f.frequency.setTargetAtTime(b.H, now, 0.02));
+  PB.gain.gain.setTargetAtTime(pbGain(b), now, 0.05);
+}
+$('#m-play').onclick=()=>{ if (PB.playing) pbStop(); else pbStart(); };
+['pl','ph'].forEach(k=>$('#m-'+k).addEventListener('input',()=>pbChanged(false)));
+$('#m-pg').addEventListener('change',()=>pbChanged(false));
+$('#m-po').addEventListener('change',()=>pbChanged(true));
+$('#m-pcopy').onclick=()=>{ $('#m-pl').value=$('#m-f1').value; $('#m-ph').value=$('#m-f2').value;
+  if (pbMode()!=='bp') $$('#m-pf button').forEach(b=>b.classList.toggle('on',b.dataset.v==='bp')), $('#m-pf').dataset.v='bp';
+  pbChanged(true); };
+
 /* ---------------- CSV import ---------------- */
 // Parses a numeric CSV without building one string per line (sample CSVs can have millions of rows).
 // Lines starting with # are skipped. Delimiter: comma, semicolon or tab; with ; or tab a decimal comma is accepted.
@@ -1332,7 +1437,7 @@ function loadMic(csv, name){
   if (fs>=1000) fs=Math.round(fs);
   const x=new Float32Array(csv.n); for (let i=0;i<x.length;i++){ const v=a[i]; x[i]=Number.isFinite(v)?v:0; }
   if (x.length<64){ toast('Too few samples in the CSV', 4000); return false; }
-  M.fs=fs; M.data=x; M.chunks=[]; M.iso='file:'+name; M.lv=null;
+  pbStop(); M.fs=fs; M.data=x; M.chunks=[]; M.iso='file:'+name; M.lv=null;
   M.levels=[]; for (let s=0;s<x.length;s+=4096){ const e=Math.min(x.length,s+4096); let ss=0, pk=0;
     for (let i=s;i<e;i++){ const v=x[i]; ss+=v*v; const av=v<0?-v:v; if (av>pk) pk=av; }
     M.levels.push([s/fs, 20*Math.log10(Math.sqrt(ss/(e-s))+1e-12), 20*Math.log10(pk+1e-12)]); }
